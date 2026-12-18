@@ -11,7 +11,8 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -21,11 +22,17 @@ import static java.util.Objects.nonNull;
 @RequiredArgsConstructor
 public class NextDnsRewriteService {
 
+    private static final int LIMIT = 500;
+    private static final List<String> PRIORITY = List.of(
+            "daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com",
+            "antigravity-pa.googleapis.com", "antigravity.googleapis.com",
+            "antigravity-unleash.goog", "antigravity.google");
+
     private final NextDnsRewriteClient nextDnsRewriteClient;
     private final ExcludeRedirectCheckService excludeRedirectCheckService;
 
     public Map<String, CreateRewriteDto> buildNewRewrites(List<HostsOverrideListsLoader.BypassRoute> overrides) {
-        Map<String, CreateRewriteDto> rewriteDtos = new HashMap<>();
+        Map<String, CreateRewriteDto> rewriteDtos = new LinkedHashMap<>();
         overrides.forEach(route -> rewriteDtos.putIfAbsent(route.website(), new CreateRewriteDto(route.website(), route.ip())));
         return rewriteDtos;
     }
@@ -61,7 +68,26 @@ public class NextDnsRewriteService {
             Log.io("Removing %s excluded rewrites from NextDNS".formatted(ignoredIds.size()));
             NextDnsRateLimitedApiProcessor.callApi(ignoredIds, nextDnsRewriteClient::deleteRewriteById);
         }
-        return List.copyOf(newRewriteRequests.values());
+        // Count actual rows after deletion, including manual and duplicate entries.
+        List<RewriteDto> remaining = outdatedIds.isEmpty() && ignoredIds.isEmpty()
+                ? existingRewrites : getExistingRewrites();
+        var existingNames = existingRewrites.stream().map(RewriteDto::name).toList();
+        var pending = new ArrayList<>(newRewriteRequests.values());
+        // Stable sort preserves source order for other new domains.
+        pending.sort(Comparator.comparingInt(rule -> {
+            if (existingNames.contains(rule.name())) return -1;
+            int rank = PRIORITY.indexOf(rule.name());
+            return rank < 0 ? PRIORITY.size() : rank;
+        }));
+        int available = Math.max(0, LIMIT - remaining.size());
+        if (pending.size() > available) {
+            var skipped = pending.subList(available, pending.size());
+            var missing = skipped.stream().map(CreateRewriteDto::name).filter(PRIORITY::contains).toList();
+            Log.common("::warning::NextDNS limit %d: occupied=%d, planned=%d, skipped=%d, skipped priority=%s"
+                    .formatted(LIMIT, remaining.size(), available, skipped.size(), missing));
+            return List.copyOf(pending.subList(0, available));
+        }
+        return List.copyOf(pending);
     }
 
     public List<RewriteDto> getExistingRewrites() {

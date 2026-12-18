@@ -5,6 +5,10 @@ on:
     - cron: '30 1 * * *' # 04:30 MSK (01:30 UTC)
   workflow_dispatch:
 
+concurrency:
+  group: dns-profile-sync
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -37,5 +41,9 @@ jobs:
 
       - name: Run application
         run: |
+          if [[ -z "${BLOCK//[[:space:],]/}" && -z "${REDIRECT//[[:space:],]/}" ]]; then
+            echo "::error::No sources configured. Refusing to clear DNS settings."
+            exit 1
+          fi
           echo "Starting application..."
           java --enable-preview -jar target/*.jar
