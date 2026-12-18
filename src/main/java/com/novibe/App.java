@@ -23,6 +23,10 @@ public class App {
 
         List<DnsProfile> dnsProfiles = EnvParser.parseProfiles();
 
+        boolean selected = System.getenv("SYNC_MODE") != null;
+        if (selected && (dnsProfiles.size() != 1 || !"NEXTDNS".equals(dnsProfiles.getFirst().dnsProvider()))) {
+            throw new IllegalStateException("Selected sync requires a single NextDNS profile");
+        }
         String commonsBasePackage = "com.novibe.common";
         commonContext = new AnnotationConfigApplicationContext(commonsBasePackage);
         AnnotationConfigApplicationContext currentContext = null;
@@ -35,9 +39,11 @@ public class App {
                 runner.run();
 
             } catch (ProcessException processException) {
+                if (selected) throw processException;
                 Log.fail("Process Exception on profile " + dnsProfile.number());
                 Log.fail(processException.getMessage());
             } catch (Exception exception) {
+                if (selected) throw new IllegalStateException(exception);
                 Log.fail("Unexpected exception on profile " + dnsProfile.number());
                 exception.printStackTrace(System.out);
             } finally {

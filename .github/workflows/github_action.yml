@@ -4,6 +4,21 @@ on:
   schedule:
     - cron: '30 1 * * *' # 04:30 MSK (01:30 UTC)
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [preview, apply, sync]
+        default: preview
+        description: Preview, apply reviewed cleanup, or refresh selected domains only
+      certificate:
+        type: string
+        description: Public PEM certificate (base64) for encrypted preview
+      plan_sha:
+        type: string
+        description: Reviewed preview SHA256 required for apply
+
+permissions:
+  contents: read
 
 concurrency:
   group: dns-profile-sync
@@ -13,6 +28,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     environment: DNS
+    timeout-minutes: 30
 
     env:
       DNS: ${{ vars.DNS }}
@@ -20,8 +36,8 @@ jobs:
       REDIRECT: ${{ vars.REDIRECT }}
       EXCLUDE_REDIRECT: ${{ vars.EXCLUDE_REDIRECT }}
 
-      CLIENT_ID: ${{ secrets.CLIENT_ID }}
-      AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
+      SYNC_MODE: ${{ inputs.mode || 'sync' }}
+      PLAN_SHA: ${{ inputs.plan_sha }}
 
       TZ: Europe/Moscow
 
@@ -39,7 +55,17 @@ jobs:
       - name: Build with Maven
         run: mvn -B clean package
 
+      - name: Check selection on simulated profile
+        run: |
+          mkdir -p target/simulation
+          cd target/simulation
+          ln -s ../../src src
+          DNS=NEXTDNS CLIENT_ID=test AUTH_SECRET=test EXCLUDE_REDIRECT='' java --enable-preview -ea -cp "../test-classes:../*" com.novibe.SelectionCheck
+
       - name: Run application
+        env:
+          CLIENT_ID: ${{ secrets.CLIENT_ID }}
+          AUTH_SECRET: ${{ secrets.AUTH_SECRET }}
         run: |
           if [[ -z "${BLOCK//[[:space:],]/}" && -z "${REDIRECT//[[:space:],]/}" ]]; then
             echo "::error::No sources configured. Refusing to clear DNS settings."
@@ -47,3 +73,19 @@ jobs:
           fi
           echo "Starting application..."
           java --enable-preview -jar target/*.jar
+
+      - name: Encrypt preview
+        if: inputs.mode == 'preview'
+        env:
+          CERTIFICATE: ${{ inputs.certificate }}
+        run: |
+          printf '%s' "$CERTIFICATE" | base64 -d > recipient.pem
+          openssl cms -encrypt -binary -aes-256-cbc -in plan.json -outform DER -out plan.cms recipient.pem
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'preview'
+        with:
+          name: encrypted-plan
+          path: plan.cms
+          if-no-files-found: error
+          retention-days: 1

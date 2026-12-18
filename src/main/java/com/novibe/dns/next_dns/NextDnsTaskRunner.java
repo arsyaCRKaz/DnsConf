@@ -26,6 +26,10 @@ public class NextDnsTaskRunner extends DnsTaskRunner {
     @Override
     public void greetingMessage() {
         Log.global("Setting up Profile " + dnsProfile.number() + " (NextDNS)");
+        if (System.getenv("SYNC_MODE") != null) {
+            Log.common("Selected services only. Denylist untouched.");
+            return;
+        }
         Log.common("""
                 Script behaviour: old BLOCK/REDIRECT settings are about to be updated via provided BLOCK/REDIRECT sources.
                 - if no sources provided, then all NextDNS settings will be removed.
@@ -37,6 +41,14 @@ public class NextDnsTaskRunner extends DnsTaskRunner {
 
     @Override
     protected void process() {
+        String mode = System.getenv("SYNC_MODE");
+        if (mode != null) {
+            var sources = EnvParser.parse(REDIRECT);
+            if (sources.isEmpty()) throw new IllegalStateException("Missing REDIRECT");
+            var rules = nextDnsRewriteService.buildNewRewrites(overrideListsLoader.fetchWebsites(sources));
+            nextDnsRewriteService.syncSelected(rules, mode, System.getenv("PLAN_SHA"));
+            return;
+        }
         List<String> blockSources = EnvParser.parse(BLOCK);
         if (!blockSources.isEmpty()) {
             Log.step("Obtain block lists from %s sources".formatted(blockSources.size()));

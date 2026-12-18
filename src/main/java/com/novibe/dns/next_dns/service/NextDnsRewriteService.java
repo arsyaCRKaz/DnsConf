@@ -10,6 +10,14 @@ import com.novibe.dns.next_dns.http.dto.response.rewrite.RewriteDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
+import com.google.gson.Gson;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.stream.Collectors;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -88,6 +96,74 @@ public class NextDnsRewriteService {
             return List.copyOf(pending.subList(0, available));
         }
         return List.copyOf(pending);
+    }
+
+    @lombok.SneakyThrows
+    public void syncSelected(Map<String, CreateRewriteDto> source, String mode, String confirmation) {
+        if (!Set.of("preview", "apply", "sync").contains(mode)) throw new IllegalArgumentException("Invalid mode");
+        Set<String> selected;
+        try (var stream = getClass().getResourceAsStream("/selected-domains.txt")) {
+            selected = new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+                    .lines().map(String::strip).filter(s -> !s.isEmpty() && !s.startsWith("#"))
+                    .collect(Collectors.toSet());
+        }
+        source.keySet().retainAll(selected);
+        source.keySet().removeIf(excludeRedirectCheckService::shouldExclude);
+        if (!source.keySet().equals(selected) || !selected.containsAll(PRIORITY) || selected.size() > LIMIT) {
+            throw new IllegalStateException("Incomplete or excluded selection. No changes made.");
+        }
+        var before = getExistingRewrites();
+        var current = new TreeMap<String, String>();
+        for (var row : before) {
+            if (current.put(row.name(), row.content()) != null) throw new IllegalStateException("Duplicate domain");
+        }
+        var target = new TreeMap<String, String>();
+        source.forEach((name, rule) -> target.put(name, rule.content()));
+        boolean prune = !"sync".equals(mode);
+        var extra = before.stream().filter(r -> !selected.contains(r.name())).toList();
+        var updates = before.stream().filter(r -> selected.contains(r.name())
+                && !r.content().equals(target.get(r.name()))).toList();
+        var additions = source.values().stream().filter(r -> !current.containsKey(r.name())).toList();
+        Log.common("Existing=%d selected=%d add=%d update=%d remove=%d".formatted(
+                before.size(), selected.size(), additions.size(), updates.size(), prune ? extra.size() : 0));
+        if (prune) {
+            byte[] snapshot = new Gson().toJson(List.of(current, target)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(snapshot));
+            if ("preview".equals(mode)) {
+                Files.write(Path.of("plan.json"), snapshot);
+                Log.common("Plan SHA256=" + digest);
+                return;
+            }
+            if (!digest.equals(confirmation)) throw new IllegalStateException("Plan changed. Preview again.");
+        }
+        if (!prune && current.size() + additions.size() > LIMIT) throw new IllegalStateException("Insufficient capacity");
+        // Install selected parent rules before retiring older overrides below them.
+        var covered = extra.stream().filter(r -> selected.stream().anyMatch(d -> r.name().endsWith("." + d))).toList();
+        if (prune) {
+            if (covered.size() + selected.size() > LIMIT) throw new IllegalStateException("Insufficient capacity");
+            deleteRows(extra.stream().filter(r -> !covered.contains(r)).toList());
+        }
+        saveRewrites(additions);
+        for (var row : updates) {
+            deleteRows(List.of(row));
+            saveRewrites(List.of(source.get(row.name())));
+        }
+        verifySelected(target, false);
+        if (prune && !covered.isEmpty()) deleteRows(covered);
+        verifySelected(target, prune);
+        Log.common("Verified selected rewrites=" + selected.size());
+    }
+
+    private void deleteRows(List<RewriteDto> rows) {
+        NextDnsRateLimitedApiProcessor.callApi(rows.stream().map(RewriteDto::id).toList(),
+                nextDnsRewriteClient::deleteRewriteById);
+    }
+
+    private void verifySelected(Map<String, String> target, boolean exact) {
+        var actual = getExistingRewrites().stream().collect(Collectors.toMap(RewriteDto::name, RewriteDto::content));
+        if (!actual.entrySet().containsAll(target.entrySet()) || (exact && actual.size() != target.size())) {
+            throw new IllegalStateException("NextDNS readback mismatch");
+        }
     }
 
     public List<RewriteDto> getExistingRewrites() {
